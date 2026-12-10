@@ -17,9 +17,9 @@ indent_size = 4
 [*.{c,h,def,txt}]
 trim_trailing_whitespace = true
 
-# UTF-8 with BOM
+# UTF-8
 [*.{c,h,def,txt}]
-charset=utf-8-bom
+charset=utf-8
 
 # C/C++ code formatting
 [*.{c,h}]
