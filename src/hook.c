@@ -260,11 +260,190 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 }
 
 //-------------------------------------------------------------------------
-static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
+// Fast thread enumeration (local patch, not in upstream MinHook).
+//
+// CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) captures every thread of every
+// process on the system, and Freeze() takes one snapshot per enabled hook.
+// On a machine with a very large number of threads system wide (e.g. another
+// process leaking threads) a single snapshot can take seconds, which turns
+// hook installation into minutes. NtGetNextThread walks only the threads of
+// the current process, so the cost no longer depends on the rest of the
+// system. The set of threads that gets suspended is unchanged.
+//-------------------------------------------------------------------------
+
+#ifndef STATUS_NO_MORE_ENTRIES
+    #define STATUS_NO_MORE_ENTRIES ((LONG)0x8000001AL)
+#endif
+
+// Upper bound on threads walked in one pass. Guards against an
+// NtGetNextThread that ignores the cursor (only conceivable on a
+// compatibility layer), which would otherwise loop until out of memory.
+#define MAX_FAST_THREADS 65536
+
+// Consecutive NtGetNextThread failures before giving up on the fast path.
+#define MAX_FAST_FAILURES 3
+
+// Consecutive failures of the fast path (file scope so that EnumerateThreads
+// can also count an empty result that a snapshot contradicts).
+static UINT g_fastFailures = 0;
+
+// Set once a fast walk has returned at least one thread.
+static BOOL g_fastSawThreads = FALSE;
+
+// Set once a snapshot has confirmed that an empty fast result was real,
+// e.g. at process exit after the other threads were terminated. Only
+// allowed after the fast path has proven it can see threads at all.
+static BOOL g_trustEmpty = FALSE;
+
+typedef LONG (NTAPI *NTGETNEXTTHREAD)(
+    HANDLE ProcessHandle, HANDLE ThreadHandle, ACCESS_MASK DesiredAccess,
+    ULONG HandleAttributes, ULONG Flags, PHANDLE NewThreadHandle);
+
+#ifdef MINHOOK_TEST_COUNTERS
+// Test-only hooks for tests/minhook/mhtest.c.
+static UINT            g_snapshotCalls       = 0;
+static NTGETNEXTTHREAD g_testNtGetNextThread = NULL;
+
+static VOID ResetFastStateForTest(VOID)
+{
+    g_fastFailures   = 0;
+    g_fastSawThreads = FALSE;
+    g_trustEmpty     = FALSE;
+}
+#endif
+
+//-------------------------------------------------------------------------
+static BOOL AppendThreadId(PFROZEN_THREADS pThreads, DWORD threadId)
+{
+    if (pThreads->pItems == NULL)
+    {
+        pThreads->capacity = INITIAL_THREAD_CAPACITY;
+        pThreads->pItems
+            = (LPDWORD)HeapAlloc(g_hHeap, 0, pThreads->capacity * sizeof(DWORD));
+        if (pThreads->pItems == NULL)
+            return FALSE;
+    }
+    else if (pThreads->size >= pThreads->capacity)
+    {
+        LPDWORD p = (LPDWORD)HeapReAlloc(
+            g_hHeap, 0, pThreads->pItems, (pThreads->capacity * 2) * sizeof(DWORD));
+        if (p == NULL)
+            return FALSE;
+
+        pThreads->capacity *= 2;
+        pThreads->pItems = p;
+    }
+    pThreads->pItems[pThreads->size++] = threadId;
+    return TRUE;
+}
+
+//-------------------------------------------------------------------------
+static VOID ResetThreads(PFROZEN_THREADS pThreads)
+{
+    if (pThreads->pItems != NULL)
+        HeapFree(g_hHeap, 0, pThreads->pItems);
+
+    pThreads->pItems   = NULL;
+    pThreads->capacity = 0;
+    pThreads->size     = 0;
+}
+
+//-------------------------------------------------------------------------
+// Returns TRUE on success. On failure the list is left empty and *pFallback
+// tells whether the caller should retry with the Toolhelp snapshot (the API
+// is unavailable or failed) or give up (out of memory).
+static BOOL EnumerateThreadsFast(PFROZEN_THREADS pThreads, BOOL *pFallback)
+{
+    static NTGETNEXTTHREAD s_NtGetNextThread = NULL;
+    static BOOL            s_resolved        = FALSE;
+
+    NTGETNEXTTHREAD pfnNext;
+    HANDLE hProcess = GetCurrentProcess();
+    HANDLE hThread  = NULL;
+    DWORD  currentThreadId = GetCurrentThreadId();
+    UINT   walked   = 0;
+
+    *pFallback = TRUE;
+
+    // Callers hold the MinHook spin lock, so this lazy init is not racy.
+    if (!s_resolved)
+    {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        if (hNtdll != NULL)
+            s_NtGetNextThread = (NTGETNEXTTHREAD)(void *)GetProcAddress(hNtdll, "NtGetNextThread");
+        s_resolved = TRUE;
+    }
+
+    // After repeated failures, stay on the Toolhelp path instead of paying
+    // for a failed fast walk plus a snapshot on every later hook.
+    pfnNext = s_NtGetNextThread;
+#ifdef MINHOOK_TEST_COUNTERS
+    if (g_testNtGetNextThread != NULL)
+        pfnNext = g_testNtGetNextThread;
+#endif
+
+    if (pfnNext == NULL || g_fastFailures >= MAX_FAST_FAILURES)
+        return FALSE;
+
+    for (;;)
+    {
+        HANDLE hNext  = NULL;
+        LONG   status = pfnNext(
+            hProcess, hThread, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &hNext);
+
+        if (hThread != NULL)
+            CloseHandle(hThread);
+        hThread = NULL;
+
+        if (status == STATUS_NO_MORE_ENTRIES)
+        {
+            if (pThreads->size != 0)
+            {
+                g_fastFailures   = 0;
+                g_fastSawThreads = TRUE;
+            }
+            return TRUE;
+        }
+
+        if (status < 0 || hNext == NULL || ++walked > MAX_FAST_THREADS)
+        {
+            if (status >= 0 && hNext != NULL)
+                CloseHandle(hNext);
+            ResetThreads(pThreads);
+            ++g_fastFailures;
+            return FALSE;
+        }
+
+        hThread = hNext;
+
+        {
+            DWORD threadId = GetThreadId(hThread);
+            if (threadId != 0 && threadId != currentThreadId)
+            {
+                if (!AppendThreadId(pThreads, threadId))
+                {
+                    CloseHandle(hThread);
+                    ResetThreads(pThreads);
+                    *pFallback = FALSE;
+                    return FALSE;
+                }
+            }
+        }
+    }
+}
+
+//-------------------------------------------------------------------------
+static BOOL EnumerateThreadsSnapshot(PFROZEN_THREADS pThreads)
 {
     BOOL succeeded = FALSE;
 
-    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    HANDLE hSnapshot;
+
+#ifdef MINHOOK_TEST_COUNTERS
+    ++g_snapshotCalls;
+#endif
+
+    hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (hSnapshot != INVALID_HANDLE_VALUE)
     {
         THREADENTRY32 te;
@@ -278,32 +457,11 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
                     && te.th32OwnerProcessID == GetCurrentProcessId()
                     && te.th32ThreadID != GetCurrentThreadId())
                 {
-                    if (pThreads->pItems == NULL)
+                    if (!AppendThreadId(pThreads, te.th32ThreadID))
                     {
-                        pThreads->capacity = INITIAL_THREAD_CAPACITY;
-                        pThreads->pItems
-                            = (LPDWORD)HeapAlloc(g_hHeap, 0, pThreads->capacity * sizeof(DWORD));
-                        if (pThreads->pItems == NULL)
-                        {
-                            succeeded = FALSE;
-                            break;
-                        }
+                        succeeded = FALSE;
+                        break;
                     }
-                    else if (pThreads->size >= pThreads->capacity)
-                    {
-                        LPDWORD p;
-                        pThreads->capacity *= 2;
-                        p = (LPDWORD)HeapReAlloc(
-                            g_hHeap, 0, pThreads->pItems, pThreads->capacity * sizeof(DWORD));
-                        if (p == NULL)
-                        {
-                            succeeded = FALSE;
-                            break;
-                        }
-
-                        pThreads->pItems = p;
-                    }
-                    pThreads->pItems[pThreads->size++] = te.th32ThreadID;
                 }
 
                 te.dwSize = sizeof(THREADENTRY32);
@@ -322,6 +480,42 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
     }
 
     return succeeded;
+}
+
+//-------------------------------------------------------------------------
+static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
+{
+    BOOL fallback;
+
+    if (EnumerateThreadsFast(pThreads, &fallback))
+    {
+        if (pThreads->size != 0 || g_trustEmpty)
+            return TRUE;
+
+        // An empty result is unusual for a process running hooked code; it
+        // could mean a partial NtGetNextThread (e.g. a compatibility layer),
+        // so confirm it once with the snapshot.
+        ResetThreads(pThreads);
+        if (!EnumerateThreadsSnapshot(pThreads))
+            return FALSE;
+        if (pThreads->size == 0)
+        {
+            if (g_fastSawThreads)
+                g_trustEmpty = TRUE;
+        }
+        else
+        {
+            // The fast path missed threads the snapshot found: count it.
+            ++g_fastFailures;
+        }
+        return TRUE;
+    }
+    else if (!fallback)
+    {
+        return FALSE;
+    }
+
+    return EnumerateThreadsSnapshot(pThreads);
 }
 
 //-------------------------------------------------------------------------
