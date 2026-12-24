@@ -282,6 +282,30 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         ct->newIPs[ct->nIP] = newPos;
         ct->nIP++;
 
+#if defined(_M_X64) || defined(__x86_64__)
+        // CALL_ABS and JCC_ABS have a second instruction, map it as well. Keep it
+        // after the entry above, the first match is used for old to new mapping.
+        if (pCopySrc == &call || pCopySrc == &jcc)
+        {
+            if (ct->nIP >= ARRAYSIZE(ct->oldIPs))
+                return FALSE;
+
+            if (pCopySrc == &call)
+            {
+                // JMP +10: the call has returned, continue after it.
+                ct->oldIPs[ct->nIP] = oldPos + hs.len;
+                ct->newIPs[ct->nIP] = newPos + 6;
+            }
+            else
+            {
+                // JMP [RIP+6]: the flags are unchanged, evaluate the original Jcc again.
+                ct->oldIPs[ct->nIP] = oldPos;
+                ct->newIPs[ct->nIP] = newPos + 2;
+            }
+            ct->nIP++;
+        }
+#endif
+
         // Avoid using memcpy to reduce the footprint.
 #ifndef ALLOW_INTRINSICS
         memcpy((LPBYTE)ct->pTrampoline + newPos, pCopySrc, copySize);
