@@ -173,7 +173,11 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         else if (hs.opcode == 0xE8)
         {
             // Direct relative CALL
-            ULONG_PTR dest = pOldInst + hs.len + (INT32)hs.imm.imm32;
+            ULONG_PTR dest;
+            if (hs.flags & F_IMM16)
+                return FALSE;
+
+            dest = pOldInst + hs.len + (INT32)hs.imm.imm32;
 #if defined(_M_X64) || defined(__x86_64__)
             call.address = dest;
 #else
@@ -189,6 +193,8 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
 
             if (hs.opcode == 0xEB) // isShort jmp
                 dest += (INT8)hs.imm.imm8;
+            else if (hs.flags & F_IMM16)
+                return FALSE;
             else
                 dest += (INT32)hs.imm.imm32;
 
@@ -223,6 +229,8 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
             if ((hs.opcode & 0xF0) == 0x70      // Jcc
                 || (hs.opcode & 0xFC) == 0xE0)  // LOOPNZ/LOOPZ/LOOP/JECXZ
                 dest += (INT8)hs.imm.imm8;
+            else if (hs.flags & F_IMM16)
+                return FALSE;
             else
                 dest += (INT32)hs.imm.imm32;
 
