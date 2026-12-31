@@ -160,12 +160,6 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
             case 5: case 6:             /* half-precision maps, EVEX only */
                 if (c != 0x62)
                     hs->flags |= F_ERROR | F_ERROR_OPCODE;
-                else if (map == 5 && (opcode == 0x08 || opcode == 0x0a ||
-                                      opcode == 0x26 || opcode == 0x27 ||
-                                      opcode == 0x56 || opcode == 0x57 ||
-                                      opcode == 0x66 || opcode == 0x67 ||
-                                      opcode == 0xc2))
-                    cflags |= C_IMM8;   /* the 0F 3A forms of that map */
                 break;
             default:
                 hs->flags |= F_ERROR | F_ERROR_OPCODE;
