@@ -422,7 +422,8 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
         if (!ext && !map0f && opcode == 0xc7 && m_reg == 7)
             hs->flags |= F_RELATIVE;
         /* extrq and insertq take two imm8 operands where vmread takes none. */
-        if (!ext && map0f && opcode == 0x78 && (mand & (PRE_66 | PRE_F2)))
+        if (!ext && map0f && opcode == 0x78 && m_mod == 3 &&
+            ((mand == PRE_66 && m_reg == 0) || mand == PRE_F2))
             cflags |= C_IMM16;
 
         switch (m_mod) {
