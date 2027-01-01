@@ -106,7 +106,7 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
 
         hs->opcode = c;
         if (c == 0xc5) {
-            NEED(3);
+            NEED(2);
             map = 1;
             p++;
         } else if (c == 0x62) {
@@ -114,7 +114,7 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
             map = *p & 0x07;            /* the bit above the map is APX's B4 */
             p += 3;
         } else {
-            NEED(4);
+            NEED(3);
             map = *p & 0x1f;
             p += 2;
         }

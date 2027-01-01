@@ -86,7 +86,7 @@ unsigned int hde32_disasm(const void *code, hde32s *hs)
 
         hs->opcode = c;
         if (c == 0xc5) {
-            NEED(3);
+            NEED(2);
             map = 1;
             p++;
         } else if (c == 0x62) {
@@ -100,7 +100,7 @@ unsigned int hde32_disasm(const void *code, hde32s *hs)
             map = *p & 0x07;
             p += 3;
         } else {
-            NEED(4);
+            NEED(3);
             map = *p & 0x1f;
             p += 2;
         }
