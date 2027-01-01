@@ -62,6 +62,10 @@ static BOOL IsCodePadding(LPBYTE pInst, UINT size)
 {
     UINT i;
 
+    // The range can span two pages.
+    if (!IsExecutableAddress(pInst) || !IsExecutableAddress(pInst + size - 1))
+        return FALSE;
+
     if (pInst[0] != 0x00 && pInst[0] != 0x90 && pInst[0] != 0xCC)
         return FALSE;
 
@@ -120,15 +124,19 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
 
     do
     {
-        HDE       hs;
-        UINT      copySize;
+        HDE       hs       = { 0 };
+        UINT      copySize = 0;
         LPVOID    pCopySrc;
         ULONG_PTR pOldInst = (ULONG_PTR)ct->pTarget     + oldPos;
         ULONG_PTR pNewInst = (ULONG_PTR)ct->pTrampoline + newPos;
 
-        copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
-        if (hs.flags & F_ERROR)
-            return FALSE;
+        // The bytes past the long jump might not be code, or even be mapped.
+        if (oldPos < sizeof(JMP_REL))
+        {
+            copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
+            if (hs.flags & F_ERROR)
+                return FALSE;
+        }
 
         pCopySrc = (LPVOID)pOldInst;
         if (oldPos >= sizeof(JMP_REL))
@@ -357,9 +365,6 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         }
 
         // Can we place the long jump above the function?
-        if (!IsExecutableAddress((LPBYTE)ct->pTarget - sizeof(JMP_REL)))
-            return FALSE;
-
         if (!IsCodePadding((LPBYTE)ct->pTarget - sizeof(JMP_REL), sizeof(JMP_REL)))
             return FALSE;
 
