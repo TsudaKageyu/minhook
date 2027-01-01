@@ -251,14 +251,17 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
                              mand == PRE_NONE))) {
             ;                           /* ud2 and getsec take no operand */
         } else if (map0f && (opcode == 0xa6 || opcode == 0xa7 ||
-                                   opcode == 0xb9 || opcode == 0xff)) {
-            cflags = C_MODRM;           /* PadLock, ud1 and ud0 */
+                                   opcode == 0xb9)) {
+            cflags = C_MODRM;           /* PadLock and ud1 */
         } else if (!map0f && (opcode == 0x9e || opcode == 0x9f)) {
             ;                           /* sahf and lahf, back since 2006 */
         } else {
             hs->flags |= F_ERROR | F_ERROR_OPCODE;
-            if (map0f && (opcode & -3) == 0x24)
-                cflags = C_MODRM;       /* the test registers: shape only */
+            /* Shape only, not a claim to know the opcode: the test
+             * registers, and ud0, whose ModR/M byte only some processors
+             * consume. Its length cannot be right for every one of them. */
+            if (map0f && ((opcode & -3) == 0x24 || opcode == 0xff))
+                cflags = C_MODRM;
         }
     }
 
