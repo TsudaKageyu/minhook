@@ -106,10 +106,11 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
     };
 #endif
 
-    UINT8     oldPos   = 0;
-    UINT8     newPos   = 0;
-    ULONG_PTR jmpDest  = 0;     // Destination address of an internal jump.
-    BOOL      finished = FALSE; // Is the function completed?
+    UINT8     oldPos     = 0;
+    UINT8     newPos     = 0;
+    ULONG_PTR jmpDest    = 0;     // Destination address of an internal jump.
+    ULONG_PTR resizedEnd = 0;     // End of the last instruction with an altered length.
+    BOOL      finished   = FALSE; // Is the function completed?
 #if defined(_M_X64) || defined(__x86_64__)
     UINT8     instBuf[16];
 #endif
@@ -145,12 +146,19 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
             finished = TRUE;
         }
 #if defined(_M_X64) || defined(__x86_64__)
-        else if ((hs.modrm & 0xC7) == 0x05)
+        else if ((hs.modrm & 0xC7) == 0x05 && (hs.flags & F_DISP32))
         {
             // Instructions using RIP relative addressing. (ModR/M = 00???101B)
+            // MOV to/from CR and DR can have the same ModR/M, but no displacement.
 
             // Modify the RIP relative address.
-            PUINT32 pRelAddr;
+            PUINT32  pRelAddr;
+            LONG_PTR relAddr
+                = (pOldInst + hs.len + (INT32)hs.disp.disp32) - (pNewInst + hs.len);
+
+            // The address is out of reach from the trampoline function.
+            if (relAddr != (INT32)relAddr)
+                return FALSE;
 
             // Avoid using memcpy to reduce the footprint.
 #ifndef ALLOW_INTRINSICS
@@ -162,8 +170,7 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
 
             // Relative address is stored at (instruction length - immediate value length - 4).
             pRelAddr = (PUINT32)(instBuf + hs.len - ((hs.flags & 0x3C) >> 2) - 4);
-            *pRelAddr
-                = (UINT32)((pOldInst + hs.len + (INT32)hs.disp.disp32) - (pNewInst + hs.len));
+            *pRelAddr = (UINT32)relAddr;
 
             // Complete the function if JMP (FF /4).
             if (hs.opcode == 0xFF && hs.modrm_reg == 4)
@@ -202,6 +209,10 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
             if ((ULONG_PTR)ct->pTarget <= dest
                 && dest < ((ULONG_PTR)ct->pTarget + sizeof(JMP_REL)))
             {
+                // Can't jump back over an instruction with an altered length.
+                if (dest < resizedEnd)
+                    return FALSE;
+
                 if (jmpDest < dest)
                     jmpDest = dest;
             }
@@ -238,6 +249,10 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
             if ((ULONG_PTR)ct->pTarget <= dest
                 && dest < ((ULONG_PTR)ct->pTarget + sizeof(JMP_REL)))
             {
+                // Can't jump back over an instruction with an altered length.
+                if (dest < resizedEnd)
+                    return FALSE;
+
                 if (jmpDest < dest)
                     jmpDest = dest;
             }
@@ -261,9 +276,10 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
                 copySize = sizeof(jcc);
             }
         }
-        else if ((hs.opcode & 0xFE) == 0xC2)
+        else if ((hs.opcode & 0xFE) == 0xC2
+            || (hs.opcode == 0xFF && (hs.modrm_reg == 4 || hs.modrm_reg == 5)))
         {
-            // RET (C2 or C3)
+            // RET (C2 or C3) or indirect JMP (FF /4 or FF /5)
 
             // Complete the function if not in a branch.
             finished = (pOldInst >= jmpDest);
@@ -274,9 +290,14 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
             return FALSE;
         }
 
-        // Can't alter the instruction length in a branch.
-        if (pOldInst < jmpDest && copySize != hs.len)
-            return FALSE;
+        if (copySize != hs.len)
+        {
+            // Can't alter the instruction length in a branch.
+            if (pOldInst < jmpDest)
+                return FALSE;
+
+            resizedEnd = pOldInst + hs.len;
+        }
 
         // Trampoline function is too large.
         if ((newPos + copySize) > TRAMPOLINE_MAX_SIZE)
