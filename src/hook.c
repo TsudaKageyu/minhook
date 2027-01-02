@@ -394,6 +394,8 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
 {
     PHOOK_ENTRY pHook = &g_hooks.pItems[pos];
     DWORD  oldProtect;
+    DWORD  unused;
+    MEMORY_BASIC_INFORMATION last;
     SIZE_T patchSize    = sizeof(JMP_REL);
     LPBYTE pPatchTarget = (LPBYTE)pHook->pTarget;
 
@@ -402,6 +404,10 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
         pPatchTarget -= sizeof(JMP_REL);
         patchSize    += sizeof(JMP_REL_SHORT);
     }
+
+    // The patch can span two pages with different protections, but VirtualProtect
+    // only returns the protection of the first one.
+    VirtualQuery(pPatchTarget + patchSize - 1, &last, sizeof(last));
 
     if (!VirtualProtect(pPatchTarget, patchSize, PAGE_EXECUTE_READWRITE, &oldProtect))
         return MH_ERROR_MEMORY_PROTECT;
@@ -427,7 +433,9 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
             memcpy(pPatchTarget, pHook->backup, sizeof(JMP_REL));
     }
 
-    VirtualProtect(pPatchTarget, patchSize, oldProtect, &oldProtect);
+    VirtualProtect(pPatchTarget, last.Protect == oldProtect ? patchSize : 1, oldProtect, &unused);
+    if (last.Protect != oldProtect)
+        VirtualProtect(pPatchTarget + patchSize - 1, 1, last.Protect, &unused);
 
     // Just-in-case measure.
     FlushInstructionCache(GetCurrentProcess(), pPatchTarget, patchSize);
