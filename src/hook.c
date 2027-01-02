@@ -203,9 +203,9 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 
     CONTEXT c;
 #if defined(_M_X64) || defined(__x86_64__)
-    DWORD64 *pIP = &c.Rip;
+    DWORD_PTR *pIP = (DWORD_PTR *)&c.Rip;
 #else
-    DWORD   *pIP = &c.Eip;
+    DWORD_PTR *pIP = (DWORD_PTR *)&c.Eip;
 #endif
     UINT count;
 
