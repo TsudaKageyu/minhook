@@ -46,12 +46,6 @@
 
 // Special hook position values.
 #define INVALID_HOOK_POS UINT_MAX
-#define ALL_HOOKS_POS    UINT_MAX
-
-// Freeze() action argument defines.
-#define ACTION_DISABLE      0
-#define ACTION_ENABLE       1
-#define ACTION_APPLY_QUEUED 2
 
 // Thread access rights for suspending/resuming threads.
 #define THREAD_ACCESS \
@@ -196,65 +190,45 @@ static DWORD_PTR FindNewIP(PHOOK_ENTRY pHook, DWORD_PTR ip)
 }
 
 //-------------------------------------------------------------------------
-static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
+static VOID ProcessThreadIPs(PFROZEN_THREADS pThreads, UINT pos, BOOL enable)
 {
-    // If the thread suspended in the overwritten area,
+    // If any suspended thread is in the overwritten area,
     // move IP to the proper address.
+    UINT i;
+    PHOOK_ENTRY pHook = &g_hooks.pItems[pos];
 
-    CONTEXT c;
-#if defined(_M_X64) || defined(__x86_64__)
-    DWORD64 *pIP = &c.Rip;
-#else
-    DWORD   *pIP = &c.Eip;
-#endif
-    UINT count;
-
-    c.ContextFlags = CONTEXT_CONTROL;
-    if (!GetThreadContext(hThread, &c))
+    if (pThreads->pItems == NULL)
         return;
 
-    if (pos == ALL_HOOKS_POS)
+    for (i = 0; i < pThreads->size; ++i)
     {
-        pos = 0;
-        count = g_hooks.size;
-    }
-    else
-    {
-        count = pos + 1;
-    }
-
-    for (; pos < count; ++pos)
-    {
-        PHOOK_ENTRY pHook = &g_hooks.pItems[pos];
-        BOOL        enable;
-        DWORD_PTR   ip;
-
-        switch (action)
-        {
-        case ACTION_DISABLE:
-            enable = FALSE;
-            break;
-
-        case ACTION_ENABLE:
-            enable = TRUE;
-            break;
-
-        default: // ACTION_APPLY_QUEUED
-            enable = pHook->queueEnable;
-            break;
-        }
-        if (pHook->isEnabled == enable)
+        DWORD threadId = pThreads->pItems[i];
+        HANDLE hThread;
+        if (threadId == 0)
             continue;
 
-        if (enable)
-            ip = FindNewIP(pHook, *pIP);
-        else
-            ip = FindOldIP(pHook, *pIP);
-
-        if (ip != 0)
+        hThread = OpenThread(THREAD_ACCESS, FALSE, threadId);
+        if (hThread != NULL)
         {
-            *pIP = ip;
-            SetThreadContext(hThread, &c);
+            CONTEXT c;
+#if defined(_M_X64) || defined(__x86_64__)
+            DWORD64 *pIP = &c.Rip;
+#else
+            DWORD   *pIP = &c.Eip;
+#endif
+            c.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(hThread, &c))
+            {
+                DWORD_PTR ip = enable
+                    ? FindNewIP(pHook, *pIP)
+                    : FindOldIP(pHook, *pIP);
+                if (ip != 0)
+                {
+                    *pIP = ip;
+                    SetThreadContext(hThread, &c);
+                }
+            }
+            CloseHandle(hThread);
         }
     }
 }
@@ -325,7 +299,7 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 }
 
 //-------------------------------------------------------------------------
-static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
+static MH_STATUS Freeze(PFROZEN_THREADS pThreads)
 {
     MH_STATUS status = MH_OK;
 
@@ -347,10 +321,7 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
             {
                 DWORD result = SuspendThread(hThread);
                 if (result != 0xFFFFFFFF)
-                {
                     suspended = TRUE;
-                    ProcessThreadIPs(hThread, pos, action);
-                }
                 CloseHandle(hThread);
             }
 
@@ -464,7 +435,7 @@ static MH_STATUS EnableAllHooksLL(BOOL enable)
     if (first != INVALID_HOOK_POS)
     {
         FROZEN_THREADS threads;
-        status = Freeze(&threads, ALL_HOOKS_POS, enable ? ACTION_ENABLE : ACTION_DISABLE);
+        status = Freeze(&threads);
         if (status == MH_OK)
         {
             for (i = first; i < g_hooks.size; ++i)
@@ -474,6 +445,7 @@ static MH_STATUS EnableAllHooksLL(BOOL enable)
                     status = EnableHookLL(i, enable);
                     if (status != MH_OK)
                         break;
+                    ProcessThreadIPs(&threads, i, enable);
                 }
             }
 
@@ -696,10 +668,12 @@ MH_STATUS WINAPI MH_RemoveHook(LPVOID pTarget)
             if (g_hooks.pItems[pos].isEnabled)
             {
                 FROZEN_THREADS threads;
-                status = Freeze(&threads, pos, ACTION_DISABLE);
+                status = Freeze(&threads);
                 if (status == MH_OK)
                 {
                     status = EnableHookLL(pos, FALSE);
+                    if (status == MH_OK)
+                        ProcessThreadIPs(&threads, pos, FALSE);
 
                     Unfreeze(&threads);
                 }
@@ -747,10 +721,12 @@ static MH_STATUS EnableHook(LPVOID pTarget, BOOL enable)
                 if (g_hooks.pItems[pos].isEnabled != enable)
                 {
                     FROZEN_THREADS threads;
-                    status = Freeze(&threads, pos, enable ? ACTION_ENABLE : ACTION_DISABLE);
+                    status = Freeze(&threads);
                     if (status == MH_OK)
                     {
                         status = EnableHookLL(pos, enable);
+                        if (status == MH_OK)
+                            ProcessThreadIPs(&threads, pos, enable);
 
                         Unfreeze(&threads);
                     }
@@ -860,7 +836,7 @@ MH_STATUS WINAPI MH_ApplyQueued(VOID)
         if (first != INVALID_HOOK_POS)
         {
             FROZEN_THREADS threads;
-            status = Freeze(&threads, ALL_HOOKS_POS, ACTION_APPLY_QUEUED);
+            status = Freeze(&threads);
             if (status == MH_OK)
             {
                 for (i = first; i < g_hooks.size; ++i)
@@ -868,9 +844,11 @@ MH_STATUS WINAPI MH_ApplyQueued(VOID)
                     PHOOK_ENTRY pHook = &g_hooks.pItems[i];
                     if (pHook->isEnabled != pHook->queueEnable)
                     {
-                        status = EnableHookLL(i, pHook->queueEnable);
+                        BOOL enable = pHook->queueEnable;
+                        status = EnableHookLL(i, enable);
                         if (status != MH_OK)
                             break;
+                        ProcessThreadIPs(&threads, i, enable);
                     }
                 }
 
