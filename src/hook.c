@@ -393,8 +393,12 @@ static VOID Unfreeze(PFROZEN_THREADS pThreads)
 static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
 {
     PHOOK_ENTRY pHook = &g_hooks.pItems[pos];
+    static DWORD s_pageSize = 0;
     DWORD  oldProtect;
+    DWORD  oldProtect2  = 0;
     SIZE_T patchSize    = sizeof(JMP_REL);
+    SIZE_T firstSize;
+    SIZE_T secondSize   = 0;
     LPBYTE pPatchTarget = (LPBYTE)pHook->pTarget;
 
     if (pHook->patchAbove)
@@ -403,8 +407,28 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
         patchSize    += sizeof(JMP_REL_SHORT);
     }
 
-    if (!VirtualProtect(pPatchTarget, patchSize, PAGE_EXECUTE_READWRITE, &oldProtect))
+    if (s_pageSize == 0)
+    {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        s_pageSize = si.dwPageSize;
+    }
+
+    firstSize = s_pageSize - ((ULONG_PTR)pPatchTarget & (s_pageSize - 1));
+    if (firstSize < patchSize)
+        secondSize = patchSize - firstSize;
+    else
+        firstSize = patchSize;
+
+    if (!VirtualProtect(pPatchTarget, firstSize, PAGE_EXECUTE_READWRITE, &oldProtect))
         return MH_ERROR_MEMORY_PROTECT;
+
+    if (secondSize != 0 &&
+        !VirtualProtect(pPatchTarget + firstSize, secondSize, PAGE_EXECUTE_READWRITE, &oldProtect2))
+    {
+        VirtualProtect(pPatchTarget, firstSize, oldProtect, &oldProtect);
+        return MH_ERROR_MEMORY_PROTECT;
+    }
 
     if (enable)
     {
@@ -427,7 +451,9 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
             memcpy(pPatchTarget, pHook->backup, sizeof(JMP_REL));
     }
 
-    VirtualProtect(pPatchTarget, patchSize, oldProtect, &oldProtect);
+    VirtualProtect(pPatchTarget, firstSize, oldProtect, &oldProtect);
+    if (secondSize != 0)
+        VirtualProtect(pPatchTarget + firstSize, secondSize, oldProtect2, &oldProtect2);
 
     // Just-in-case measure.
     FlushInstructionCache(GetCurrentProcess(), pPatchTarget, patchSize);
