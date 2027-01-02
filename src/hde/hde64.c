@@ -191,6 +191,9 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
             hs->opcode = 0xd5;
             hs->opcode2 = c;
             map0f = 1;
+            /* Map 1 rows 0x3* and 0x8* are reserved under REX2. */
+            if ((c & 0xf0) == 0x30 || (c & 0xf0) == 0x80)
+                hs->flags |= F_ERROR | F_ERROR_OPCODE;
             ht += DELTA_OPCODES;
             goto opcode_ready;
         }
@@ -204,6 +207,14 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
             c == 0x26 || c == 0x2e || c == 0x36 || c == 0x3e ||
             c == 0x64 || c == 0x65 || c == 0x66 || c == 0x67 ||
             c == 0xf0 || c == 0xf2 || c == 0xf3)
+            hs->flags |= F_ERROR | F_ERROR_OPCODE;
+        /* Map 0 rows 0x7*, 0xA* (except 0xA1, JMPABS) and 0xE* are reserved
+         * under REX2. JMPABS requires REX2.W = 0 and rejects 66/67/F0/F2/F3. */
+        if ((c & 0xf0) == 0x70 || (c & 0xf0) == 0xe0 ||
+            ((c & 0xf0) == 0xa0 && c != 0xa1))
+            hs->flags |= F_ERROR | F_ERROR_OPCODE;
+        else if (c == 0xa1 &&
+                 (hs->rex_w || (pref & (PRE_66 | PRE_67 | PRE_LOCK | PRE_F2 | PRE_F3))))
             hs->flags |= F_ERROR | F_ERROR_OPCODE;
         if (hs->rex_w && (c & 0xf8) == 0xb8)
             op64++;             /* B8+r, map 0's mov r64, imm64 */
@@ -230,8 +241,9 @@ unsigned int hde64_disasm(const void *code, hde64s *hs)
         ht += DELTA_OPCODES;
     } else if (c >= 0xa0 && c <= 0xa3) {
         /* moffs: the absolute address is as wide as the address size, so
-         * eight bytes unless 67 selects 32-bit addressing. */
-        if (!(pref & PRE_67))
+         * eight bytes unless 67 selects 32-bit addressing. JMPABS (REX2 A1)
+         * always takes an 8-byte target even when 67 is present. */
+        if (!(pref & PRE_67) || (have_rex2 && c == 0xa1))
             op64++;
         pref &= ~PRE_66;
     }
